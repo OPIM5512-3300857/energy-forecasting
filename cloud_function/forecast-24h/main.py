@@ -39,6 +39,8 @@ import pandas as pd
 from google.cloud import storage
 from pandas.tseries.holiday import USFederalHolidayCalendar
 
+from final_features import add_range_features
+
 PROJECT_ID = os.getenv("PROJECT_ID", "")
 GCS_BUCKET = os.getenv("GCS_BUCKET", "")
 ENERGY_PREFIX = os.getenv("ENERGY_PREFIX", "energy")
@@ -180,9 +182,11 @@ def forest_range(bucket, card, X):
     if not bucket.blob(QRF_MODEL_KEY).exists():
         raise ValueError("Your model card says " + str(card.get("range_method")) + ", but energy/models/model_qrf.joblib is missing.")
     model = joblib.load(io.BytesIO(bucket.blob(QRF_MODEL_KEY).download_as_bytes()))
-    q = np.asarray(model.predict(X[FEATURES]), dtype=float)
+    range_columns = card.get("range_features", FEATURES)
+    range_X = X[range_columns]
+    q = np.asarray(model.predict(range_X), dtype=float)
     if q.ndim != 2 or q.shape[1] != 3:
-        q = np.asarray(model.predict(X[FEATURES], quantiles=[0.1, 0.5, 0.9]), dtype=float)
+        q = np.asarray(model.predict(range_X, quantiles=[0.1, 0.5, 0.9]), dtype=float)
     q = np.sort(q, axis=1)
     low = q[:, 0]
     expected = q[:, 1]
@@ -285,7 +289,14 @@ def run_once(dry_run: bool = False) -> dict:
     pool_info = {}
     try:                         # a broken range never costs you your expected-value forecast
         if str(card.get("range_method", "none")) in ["range_model", "quantile_forest"]:
-            low, model_expected, high = forest_range(bucket, card, X)
+            range_columns = card.get("range_features", FEATURES)
+            X_range = X
+            if "solar_proxy" in range_columns:
+                completed_load = load.loc[load.index < this_hour]
+                X_range = add_range_features(X, weather, completed_load)
+                if X_range[range_columns].isna().any().any():
+                    raise ValueError("An expanded range-model input is missing.")
+            low, model_expected, high = forest_range(bucket, card, X_range)
             preds = model_expected             # the expected value is the model's middle column (its median)
             range_method = str(card.get("range_method"))
         elif str(card.get("range_method", "none")) == "hrrr_qrf_pooled":
