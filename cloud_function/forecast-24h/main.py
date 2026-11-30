@@ -26,6 +26,7 @@
 # No model yet? It politely does nothing ("status": "no_model"). No ISO-NE data yet? "status": "no_load_data".
 # HTTP entrypoint: forecast_24h_http
 
+import hashlib
 import io
 import json
 import logging
@@ -62,6 +63,9 @@ LOAD_KEY = f"{ENERGY_PREFIX}/datasets/ct_load_5min_hourly_master.csv"
 LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
 HISTORY_PREFIX = f"{ENERGY_PREFIX}/forecasts/history"
 MASTER_KEY = f"{ENERGY_PREFIX}/datasets/forecasts_master.csv"
+RAW_LEAD1_PREFIX = f"{ENERGY_PREFIX}/forecasts/lead1_raw"
+IMPLEMENTATION = "rolling_lead1_v1"
+CORRECTION_MODE = "lead1_recent_residual_v1"
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -99,11 +103,12 @@ def make_features(hours_utc, weather, load):
 # ----------------------------------------------------------------------------------------------------------------
 
 
-def read_csv(bucket, key):
+def read_csv(bucket, key, timeout=None):
     blob = bucket.blob(key)
-    if not blob.exists():
+    options = {} if timeout is None else {"timeout": timeout, "retry": None}
+    if not blob.exists(**options):
         return None
-    return pd.read_csv(io.BytesIO(blob.download_as_bytes()))
+    return pd.read_csv(io.BytesIO(blob.download_as_bytes(**options)))
 
 
 def latest_weather(forecasts: pd.DataFrame) -> pd.DataFrame:
@@ -174,14 +179,17 @@ def hrrr_run_tables(card, now):
     return tables
 
 
-def forest_range(bucket, card, X):
+def forest_range(bucket, card, X, model_bytes=None):
     """Final project: ONE model on the NWS forecast only. If model.predict(X) gives 3 columns, they are low, expected
     and high; otherwise the model is a quantile forest and is asked for its 10th, 50th and 90th percentiles. Each row is
     sorted so low <= expected <= high, then range_widen stretches low and high around the expected value.
     Returns (low, expected, high)."""
-    if not bucket.blob(QRF_MODEL_KEY).exists():
-        raise ValueError("Your model card says " + str(card.get("range_method")) + ", but energy/models/model_qrf.joblib is missing.")
-    model = joblib.load(io.BytesIO(bucket.blob(QRF_MODEL_KEY).download_as_bytes()))
+    if model_bytes is None:
+        blob = bucket.blob(QRF_MODEL_KEY)
+        if not blob.exists():
+            raise ValueError("Your model card says " + str(card.get("range_method")) + ", but energy/models/model_qrf.joblib is missing.")
+        model_bytes = blob.download_as_bytes()
+    model = joblib.load(io.BytesIO(model_bytes))
     range_columns = card.get("range_features", FEATURES)
     range_X = X[range_columns]
     q = np.asarray(model.predict(range_X), dtype=float)
@@ -250,6 +258,80 @@ def pooled_range(bucket, card, targets, load, nws_weather, now):
     return low, expected, high, info
 
 
+def lead1_raw_key(issued_at):
+    stamp = pd.Timestamp(issued_at).strftime("%Y%m%dT%H%M%SZ")
+    return f"{RAW_LEAD1_PREFIX}/{stamp}.json"
+
+
+def previous_raw_p50(bucket, entry, current_version):
+    if entry["model_version"] != current_version:
+        # The activation notebook only permits the exact uncorrected parent.
+        return float(entry["predicted_load_mw"])
+    blob = bucket.blob(lead1_raw_key(entry["issued_at_utc"]))
+    if not blob.exists(timeout=3, retry=None):
+        return np.nan
+    raw = json.loads(blob.download_as_text(timeout=3, retry=None))
+    if (
+        raw.get("model_version") != current_version
+        or pd.Timestamp(raw.get("issued_at_utc")) != entry["issued_at_utc"]
+        or pd.Timestamp(raw.get("target_hour_utc")) != entry["target_hour_utc"]
+    ):
+        return np.nan
+    return float(raw["raw_p50_mw"])
+
+
+def recent_completed_actuals(load_table, now):
+    issue_hour = pd.Timestamp(now).floor("h")
+    hours = pd.date_range(end=issue_hour - pd.Timedelta(hours=1), periods=3, freq="h")
+    required_columns = {"hour_utc", "load_mw_5min_avg", "n_intervals", "scraped_at_utc"}
+    if not required_columns.issubset(load_table):
+        return None
+    actual = load_table.loc[load_table["hour_utc"].isin(hours)].set_index("hour_utc").sort_index()
+    if not actual.index.equals(hours):
+        return None
+    latest_scrape = pd.to_datetime(actual["scraped_at_utc"], errors="coerce", utc=True)
+    complete = pd.to_numeric(actual["n_intervals"], errors="coerce").eq(12)
+    actual_mw = pd.to_numeric(actual["load_mw_5min_avg"], errors="coerce").to_numpy()
+    if not (complete & latest_scrape.le(now) & latest_scrape.ge(actual.index + pd.Timedelta(hours=1))).all():
+        return None
+    if not np.isfinite(actual_mw).all():
+        return None
+    return pd.Series(actual_mw, index=hours)
+
+
+def lead1_adjustment(bucket, actual, history, model_version, parent_version, info):
+    hours = actual.index
+    info["lead1_correction_status"] = "waiting_for_raw_forecasts"
+    if history is None:
+        return 0.0
+    columns = ["issued_at_utc", "target_hour_utc", "model_version", "predicted_load_mw"]
+    versions = [model_version, parent_version] if parent_version else [model_version]
+    eligible = (
+        pd.to_numeric(history["lead_hours"], errors="coerce").eq(1)
+        & history["range_method"].eq("range_model")
+        & history["model_version"].isin(versions)
+    )
+    recent = history.loc[eligible, columns].copy()
+    for name in ["issued_at_utc", "target_hour_utc"]:
+        recent[name] = pd.to_datetime(recent[name], errors="coerce", utc=True)
+    recent = recent.loc[
+        recent["target_hour_utc"].isin(hours)
+        & recent["issued_at_utc"].dt.floor("h").eq(recent["target_hour_utc"] - pd.Timedelta(hours=1))
+    ]
+    recent = recent.sort_values("issued_at_utc", kind="stable").drop_duplicates("target_hour_utc", keep="last")
+    recent = recent.sort_values("target_hour_utc")
+    if not pd.DatetimeIndex(recent["target_hour_utc"]).equals(hours):
+        return 0.0
+    raw_mw = np.array([previous_raw_p50(bucket, row, model_version) for _, row in recent.iterrows()])
+    if not np.isfinite(raw_mw).all():
+        return 0.0
+    adjustment = float(np.clip(0.5 * (actual.to_numpy() - raw_mw).mean(), -150, 150))
+    info.update(lead1_correction_status="applied", lead1_residuals_used=len(raw_mw),
+                lead1_parent_forecasts_used=int(recent["model_version"].ne(model_version).sum()),
+                lead1_adjustment_mw=round(adjustment, 3))
+    return adjustment
+
+
 def run_once(dry_run: bool = False) -> dict:
     bucket = storage.Client(project=PROJECT_ID).bucket(GCS_BUCKET)
     if not bucket.blob(MODEL_KEY).exists():
@@ -259,6 +341,17 @@ def run_once(dry_run: bool = False) -> dict:
     if bucket.blob(CARD_KEY).exists():
         card = json.loads(bucket.blob(CARD_KEY).download_as_text())
     model_version = str(card.get("trained_at", "unknown"))
+    config = card.get("live_residual_correction")
+    correction_info = {
+        "forecast_implementation": IMPLEMENTATION,
+        "lead1_correction_status": "disabled",
+        "lead1_adjustment_mw": 0.0,
+        "lead1_residuals_used": 0,
+        "lead1_parent_forecasts_used": 0,
+        "lead1_raw_saved": False,
+    }
+    configured = isinstance(config, dict) and config.get("mode") == CORRECTION_MODE
+    range_bytes = None
 
     forecasts = read_csv(bucket, WEATHER_KEY)
     if forecasts is None or len(forecasts) == 0:
@@ -296,7 +389,9 @@ def run_once(dry_run: bool = False) -> dict:
                 X_range = add_range_features(X, weather, completed_load)
                 if X_range[range_columns].isna().any().any():
                     raise ValueError("An expanded range-model input is missing.")
-            low, model_expected, high = forest_range(bucket, card, X_range)
+            if configured and card.get("range_method") == "range_model":
+                range_bytes = bucket.blob(QRF_MODEL_KEY).download_as_bytes()
+            low, model_expected, high = forest_range(bucket, card, X_range, range_bytes)
             preds = model_expected             # the expected value is the model's middle column (its median)
             range_method = str(card.get("range_method"))
         elif str(card.get("range_method", "none")) == "hrrr_qrf_pooled":
@@ -313,6 +408,40 @@ def run_once(dry_run: bool = False) -> dict:
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
+    raw_record = None
+    old = None
+    history_read = False
+    if config is not None:
+        correction_info["lead1_correction_status"] = "invalid_configuration"
+    if configured:
+        correction_info["lead1_correction_status"] = "range_unavailable"
+        raw_band = [low[0], preds[0], high[0]]
+        if range_method == "range_model" and np.isfinite(raw_band).all() and np.all(np.diff(raw_band) >= 0):
+            correction_info["lead1_correction_status"] = "base_model_mismatch"
+            base_matches = range_bytes is not None and hashlib.sha256(range_bytes).hexdigest() == config.get("base_model_sha256")
+            if base_matches:
+                raw_record = {
+                    "issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "target_hour_utc": targets[0].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "model_version": model_version,
+                    "raw_p50_mw": float(preds[0]),
+                }
+                parent = config.get("parent_model_version")
+                # The current model never qualifies as its own uncorrected parent.
+                parent = parent if isinstance(parent, str) and parent != model_version else None
+                correction_info["lead1_correction_status"] = "waiting_for_actuals"
+                try:
+                    actual = recent_completed_actuals(load_table, now)
+                    if actual is not None:
+                        old = read_csv(bucket, MASTER_KEY, timeout=3)
+                        history_read = True
+                        adjustment = lead1_adjustment(bucket, actual, old, model_version, parent, correction_info)
+                        low[0] += adjustment
+                        preds[0] += adjustment
+                        high[0] += adjustment
+                except Exception as err:
+                    logging.warning("Lead-1 correction unavailable: %s", err)
+                    correction_info["lead1_correction_status"] = "unavailable"
     out = pd.DataFrame({"issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "target_hour_utc": targets.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "lead_hours": np.arange(1, HOURS_AHEAD + 1),
@@ -329,6 +458,7 @@ def run_once(dry_run: bool = False) -> dict:
                "range_error": range_error,
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
+    summary.update(correction_info)
     if dry_run:
         summary["dry_run"] = True
         return summary
@@ -336,9 +466,16 @@ def run_once(dry_run: bool = False) -> dict:
     csv_text = out.to_csv(index=False)
     bucket.blob(LATEST_KEY).upload_from_string(csv_text, content_type="text/csv")
     bucket.blob(f"{HISTORY_PREFIX}/{now.strftime('%Y%m%dT%H%M%SZ')}.csv").upload_from_string(csv_text, content_type="text/csv")
-    old = read_csv(bucket, MASTER_KEY)
+    if not history_read:
+        old = read_csv(bucket, MASTER_KEY)
     master = out if old is None else pd.concat([old, out], ignore_index=True)
     bucket.blob(MASTER_KEY).upload_from_string(master.to_csv(index=False), content_type="text/csv")
+    if raw_record is not None:
+        try:
+            bucket.blob(lead1_raw_key(now)).upload_from_string(json.dumps(raw_record), content_type="application/json", timeout=3, retry=None)
+            summary["lead1_raw_saved"] = True
+        except Exception as err:
+            logging.warning("Could not archive raw lead-1 forecast: %s", err)
     summary["latest_key"] = LATEST_KEY
     summary["master_rows"] = int(len(master))
     return summary
@@ -348,6 +485,11 @@ def forecast_24h_http(request):
     try:
         body = request.get_json(silent=True) or {}
         result = run_once(dry_run=bool(body.get("dry_run", False)))
+        result.setdefault("forecast_implementation", IMPLEMENTATION)
+        logging.info("Forecast implementation=%s lead1_status=%s adjustment_mw=%s model_version=%s residuals_used=%s parent_forecasts=%s raw_saved=%s",
+                     IMPLEMENTATION, result.get("lead1_correction_status"), result.get("lead1_adjustment_mw"),
+                     result.get("model_version"), result.get("lead1_residuals_used"),
+                     result.get("lead1_parent_forecasts_used"), result.get("lead1_raw_saved"))
         logging.info(json.dumps(result)[:500])
         return (json.dumps(result), 200, {"Content-Type": "application/json"})
     except Exception as e:
