@@ -31,6 +31,9 @@ import io
 import json
 import logging
 import os
+import re
+import tempfile
+import threading
 import traceback
 from datetime import datetime, timezone
 
@@ -41,6 +44,7 @@ from google.cloud import storage
 from pandas.tseries.holiday import USFederalHolidayCalendar
 
 from final_features import add_range_features
+from precision_forecast import predict_24h
 
 PROJECT_ID = os.getenv("PROJECT_ID", "")
 GCS_BUCKET = os.getenv("GCS_BUCKET", "")
@@ -64,8 +68,12 @@ LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
 HISTORY_PREFIX = f"{ENERGY_PREFIX}/forecasts/history"
 MASTER_KEY = f"{ENERGY_PREFIX}/datasets/forecasts_master.csv"
 RAW_LEAD1_PREFIX = f"{ENERGY_PREFIX}/forecasts/lead1_raw"
-IMPLEMENTATION = "rolling_lead1_v1"
+IMPLEMENTATION = "precision_horizon_v1"
 CORRECTION_MODE = "lead1_recent_residual_v1"
+PRECISION_HISTORY = f"{ENERGY_PREFIX}/models/history"
+PRECISION_SHA = re.compile(r"[0-9a-f]{64}")
+_bundle_lock = threading.Lock()
+_bundle_cache = None
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -332,26 +340,115 @@ def lead1_adjustment(bucket, actual, history, model_version, parent_version, inf
     return adjustment
 
 
-def run_once(dry_run: bool = False) -> dict:
+def load_precision_bundle(bucket, sha):
+    global _bundle_cache
+    if not isinstance(sha, str) or not PRECISION_SHA.fullmatch(sha):
+        raise ValueError("Expected a full SHA-256 digest for the precision bundle.")
+    cache_key = (bucket.name, sha)
+    with _bundle_lock:
+        if _bundle_cache is not None and _bundle_cache[0] == cache_key:
+            return _bundle_cache[1]
+        _bundle_cache = None
+        key = f"{PRECISION_HISTORY}/precision_v1_{sha}.joblib"
+        with tempfile.TemporaryDirectory(prefix="precision-") as directory:
+            filename = os.path.join(directory, "model.joblib")
+            bucket.blob(key).download_to_filename(filename, timeout=90)
+            with open(filename, "rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != sha:
+                    raise ValueError("Precision bundle digest does not match the selected model.")
+            bundle = joblib.load(filename)
+        if not isinstance(bundle, dict) or bundle.get("schema_version") != 1:
+            raise ValueError("Unsupported precision bundle schema.")
+        _bundle_cache = cache_key, bundle
+        return bundle
+
+
+def publish_forecast(bucket, out, now, summary, dry_run, old=None, history_read=False, raw_record=None):
+    if dry_run:
+        summary["dry_run"] = True
+        return summary
+
+    csv_text = out.to_csv(index=False)
+    bucket.blob(LATEST_KEY).upload_from_string(csv_text, content_type="text/csv")
+    bucket.blob(f"{HISTORY_PREFIX}/{now.strftime('%Y%m%dT%H%M%SZ')}.csv").upload_from_string(csv_text, content_type="text/csv")
+    if not history_read:
+        old = read_csv(bucket, MASTER_KEY)
+    master = out if old is None else pd.concat([old, out], ignore_index=True)
+    bucket.blob(MASTER_KEY).upload_from_string(master.to_csv(index=False), content_type="text/csv")
+    if raw_record is not None:
+        try:
+            bucket.blob(lead1_raw_key(now)).upload_from_string(json.dumps(raw_record), content_type="application/json", timeout=3, retry=None)
+            summary["lead1_raw_saved"] = True
+        except Exception as err:
+            logging.warning("Could not archive raw lead-1 forecast: %s", err)
+    summary["latest_key"] = LATEST_KEY
+    summary["master_rows"] = int(len(master))
+    return summary
+
+
+def precision_rows(bucket, sha, model_version, now, targets, forecasts, load_table, candidate):
+    if len(targets) != 24:
+        raise ValueError("The precision model requires exactly 24 hourly targets.")
+    bundle = load_precision_bundle(bucket, sha)
+    diagnostics = {}
+    bands = np.asarray(predict_24h(
+        bundle, pd.Timestamp(now).floor("h"), forecasts, load_table, as_of=now, diagnostics=diagnostics,
+    ))
+    if bands.shape != (24, 3) or not np.isfinite(bands).all() or (np.diff(bands, axis=1) < 0).any():
+        raise ValueError("The precision model did not return 24 ordered, finite bands.")
+    if candidate and diagnostics["short_experts_used"] != 4:
+        raise ValueError("The live data only supports the basic 1h model. Retry after complete telemetry arrives.")
+    low, mid, high = bands.T
+    out = pd.DataFrame({
+        "issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "target_hour_utc": targets.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "lead_hours": np.arange(1, 25),
+        "predicted_low_mw": np.round(low, 1),
+        "predicted_load_mw": np.round(mid, 1),
+        "predicted_high_mw": np.round(high, 1),
+        "model_version": model_version,
+        "range_method": "range_model",
+    })
+    return out, {
+        "status": "ok",
+        "forecast_implementation": IMPLEMENTATION,
+        "precision_status": "candidate_ready" if candidate else "active",
+        "precision_bundle_sha256": sha,
+        "model_version": model_version,
+        "issued_at_utc": out.issued_at_utc.iloc[0],
+        "first_target_utc": out.target_hour_utc.iloc[0],
+        "last_target_utc": out.target_hour_utc.iloc[-1],
+        "valid_rows": len(out),
+        "lead_path_counts": {"short_stack": 1, "recent_direct": 2, "weekday_blend": 21},
+        **diagnostics,
+        "weather_source": "nws",
+        "range_method": "range_model",
+        "range_error": "",
+        "avg_range_width_mw": round(float(np.mean(high-low)), 1),
+    }
+
+
+def previous_precision_card(bucket, card):
+    key = card.get("predecessor_model_card_key", "")
+    if not isinstance(key, str) or not key.startswith(f"{PRECISION_HISTORY}/model_card_before_precision_"):
+        raise ValueError("The precision fallback card location is invalid.")
+    previous = json.loads(bucket.blob(key).download_as_text(timeout=15))
+    if previous.get("trained_at") != card.get("precision_base_version") or previous.get("precision_model"):
+        raise ValueError("The precision fallback card does not match the prior model.")
+    return previous
+
+
+def run_once(dry_run: bool = False, candidate_sha=None) -> dict:
+    if candidate_sha is not None and not dry_run:
+        raise ValueError("A staged candidate can only be invoked in dry-run mode.")
     bucket = storage.Client(project=PROJECT_ID).bucket(GCS_BUCKET)
-    if not bucket.blob(MODEL_KEY).exists():
-        return {"status": "no_model", "message": f"Upload your model to gs://{GCS_BUCKET}/{MODEL_KEY} (Lab 5, Part 7)."}
-    model = joblib.load(io.BytesIO(bucket.blob(MODEL_KEY).download_as_bytes()))
     card = {}
     if bucket.blob(CARD_KEY).exists():
         card = json.loads(bucket.blob(CARD_KEY).download_as_text())
-    model_version = str(card.get("trained_at", "unknown"))
-    config = card.get("live_residual_correction")
-    correction_info = {
-        "forecast_implementation": IMPLEMENTATION,
-        "lead1_correction_status": "disabled",
-        "lead1_adjustment_mw": 0.0,
-        "lead1_residuals_used": 0,
-        "lead1_parent_forecasts_used": 0,
-        "lead1_raw_saved": False,
-    }
-    configured = isinstance(config, dict) and config.get("mode") == CORRECTION_MODE
-    range_bytes = None
+    precision_config = card.get("precision_model")
+    point_model = bucket.blob(MODEL_KEY)
+    if candidate_sha is None and precision_config is None and not point_model.exists():
+        return {"status": "no_model", "message": f"Upload your model to gs://{GCS_BUCKET}/{MODEL_KEY} (Lab 5, Part 7)."}
 
     forecasts = read_csv(bucket, WEATHER_KEY)
     if forecasts is None or len(forecasts) == 0:
@@ -366,6 +463,43 @@ def run_once(dry_run: bool = False) -> dict:
     now = datetime.now(timezone.utc)
     this_hour = pd.Timestamp(now).floor("h")
     targets = pd.date_range(this_hour + pd.Timedelta(hours=1), periods=HOURS_AHEAD, freq="h")
+    precision_info = {"precision_status": "legacy"}
+    if candidate_sha is not None or precision_config is not None:
+        try:
+            if candidate_sha is not None:
+                sha = candidate_sha
+                version = "staged-candidate"
+            else:
+                if not isinstance(precision_config, dict) or precision_config.get("schema_version") != 1:
+                    raise ValueError("Invalid active precision model configuration.")
+                sha = precision_config.get("bundle_sha256")
+                version = str(card["trained_at"])
+            precision, result = precision_rows(bucket, sha, version, now, targets, forecasts, load_table, candidate_sha is not None)
+        except Exception as err:
+            logging.warning("Precision forecast unavailable: %s", err)
+            message = str(err)[:220]
+            if candidate_sha is not None:
+                return {"status": "precision_candidate_failed", "dry_run": True, "precision_status": "candidate_failed", "range_error": message}
+            precision_info = {"precision_status": "fallback", "precision_error": message}
+            card = previous_precision_card(bucket, card)
+            if not point_model.exists():
+                return {"status": "no_model", **precision_info}
+        else:
+            return publish_forecast(bucket, precision, now, result, dry_run)
+
+    model = joblib.load(io.BytesIO(point_model.download_as_bytes()))
+    model_version = str(card.get("trained_at", "unknown"))
+    config = card.get("live_residual_correction")
+    correction_info = {
+        "forecast_implementation": IMPLEMENTATION,
+        "lead1_correction_status": "disabled",
+        "lead1_adjustment_mw": 0.0,
+        "lead1_residuals_used": 0,
+        "lead1_parent_forecasts_used": 0,
+        "lead1_raw_saved": False,
+    }
+    configured = isinstance(config, dict) and config.get("mode") == CORRECTION_MODE
+    range_bytes = None
     weather = latest_weather(forecasts)
     X = make_features(targets, weather, load)
 
@@ -459,33 +593,25 @@ def run_once(dry_run: bool = False) -> dict:
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
     summary.update(correction_info)
-    if dry_run:
-        summary["dry_run"] = True
-        return summary
-
-    csv_text = out.to_csv(index=False)
-    bucket.blob(LATEST_KEY).upload_from_string(csv_text, content_type="text/csv")
-    bucket.blob(f"{HISTORY_PREFIX}/{now.strftime('%Y%m%dT%H%M%SZ')}.csv").upload_from_string(csv_text, content_type="text/csv")
-    if not history_read:
-        old = read_csv(bucket, MASTER_KEY)
-    master = out if old is None else pd.concat([old, out], ignore_index=True)
-    bucket.blob(MASTER_KEY).upload_from_string(master.to_csv(index=False), content_type="text/csv")
-    if raw_record is not None:
-        try:
-            bucket.blob(lead1_raw_key(now)).upload_from_string(json.dumps(raw_record), content_type="application/json", timeout=3, retry=None)
-            summary["lead1_raw_saved"] = True
-        except Exception as err:
-            logging.warning("Could not archive raw lead-1 forecast: %s", err)
-    summary["latest_key"] = LATEST_KEY
-    summary["master_rows"] = int(len(master))
-    return summary
+    summary.update(precision_info)
+    return publish_forecast(bucket, out, now, summary, dry_run, old, history_read, raw_record)
 
 
 def forecast_24h_http(request):
     try:
-        body = request.get_json(silent=True) or {}
-        result = run_once(dry_run=bool(body.get("dry_run", False)))
+        body = request.get_json(silent=True)
+        body = {} if body is None else body
+        if not isinstance(body, dict) or not isinstance(body.get("dry_run", False), bool):
+            return (json.dumps({"status": "invalid_forecast_request", "forecast_implementation": IMPLEMENTATION}), 400, {"Content-Type": "application/json"})
+        candidate_sha = body.get("precision_bundle_sha256")
+        dry_run = body.get("dry_run", False) is True
+        if candidate_sha is not None and (not dry_run or not isinstance(candidate_sha, str) or not PRECISION_SHA.fullmatch(candidate_sha)):
+            return (json.dumps({"status": "invalid_precision_request", "forecast_implementation": IMPLEMENTATION}), 400, {"Content-Type": "application/json"})
+        result = run_once(dry_run=dry_run, candidate_sha=candidate_sha)
         result.setdefault("forecast_implementation", IMPLEMENTATION)
+        logging.info("Precision status=%s short_experts=%s error=%s version=%s",
+                     result.get("precision_status"), result.get("short_experts_used"),
+                     result.get("precision_error") or result.get("range_error"), result.get("model_version"))
         logging.info("Forecast implementation=%s lead1_status=%s adjustment_mw=%s model_version=%s residuals_used=%s parent_forecasts=%s raw_saved=%s",
                      IMPLEMENTATION, result.get("lead1_correction_status"), result.get("lead1_adjustment_mw"),
                      result.get("model_version"), result.get("lead1_residuals_used"),
